@@ -2,6 +2,10 @@
 
 All the changes to TokenForge Crucible, newest first.
 
+## Unreleased
+
+- Tested with WordPress 7.2.
+
 ## 0.5.3
 
 - The readme names TokenForge 0.58.2: from that version the canvas copy of the TokenForge stylesheet keeps the Global SCSS marker, so the dock's live preview replaces your saved SCSS instead of sitting on top of it.
