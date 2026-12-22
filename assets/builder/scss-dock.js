@@ -6,7 +6,11 @@
  * window.TokenForgeBuilder gives, no builder class sync).
  *
  * A panel docked under the canvas (like Bricks' own CSS panel) with the Global
- * SCSS editor, independent of the TokenForge window:
+ * SCSS editor, independent of the TokenForge window. A picker in its header also
+ * opens the SCSS files (partials and page files; each keeps its own editor, text,
+ * rev and undo; live preview and checks use every unsaved text, and nothing but
+ * the Global SCSS is synced with builder classes). Files are added, renamed,
+ * deleted and set to load on pages in the dashboard.
  *  - live preview: while you type, the compiled SCSS replaces the Global SCSS
  *    part of the TokenForge stylesheet in the canvas (nothing is saved);
  *  - live sync with the builder classes of the same name (when the sync is on):
@@ -34,12 +38,36 @@
 	var BUILDER = 'builder' === cfg.platform, FLAT = BLOCKS || BUILDER;
 	function tb() { return window.TokenForgeBuilder; }
 	var KEY = 'tf-scss-dock-v1', HEAD = 36, MIN_H = 120;
+	// st.source: the text last sent to Check.
 	var st = {
 		open: false, min: false, max: false, h: 300, w: 460, side: 'bottom', live: true, cheat: false,
-		loaded: false, dirty: false, quiet: false, saving: false, source: '', rev: '',
-		enabled: true, sync: false, status: {}, liveErr: null, ref: [], recipes: [], recipesOn: true,
-		elsewhere: null, cheatData: null, cheatQ: '', cheatKind: '', lint: false, lintData: []
+		loaded: false, saving: false, source: '', enabled: true, sync: false, ref: [], recipes: [], recipesOn: true,
+		cheatData: null, cheatQ: '', cheatKind: '', lint: false, lintData: []
 	};
+	var i18n = window.wp && window.wp.i18n;
+	var __ = i18n && i18n.__ ? i18n.__ : function ( s ) { return s; };
+	// Puts one value into a translated text (%s).
+	function fill( s, v ) { return s.replace( '%s', function () { return v; } ); }
+
+	// The Global SCSS (name '') or one SCSS file: its own editor, saved text, rev and state.
+	function newDoc( name ) {
+		return { name: name, ed: null, box: null, saved: '', rev: '', dirty: false, quiet: false, fromBuilder: false, unsent: false, status: {}, liveErr: null, elsewhere: null, gone: false, pages: [], types: [], loads: null };
+	}
+	// cur: the document shown (ed is its editor). docs: the files opened here. files: the list from the server.
+	var main = newDoc( '' ), cur = main, docs = Object.create( null ), files = [];
+	// Unsaved means "differs from the saved text" (a file deleted elsewhere keeps what you have).
+	function mark( d ) { d.dirty = d.ed.getValue() !== d.saved; }
+	// For the leave warning: the text of a deleted file is only here, so it counts too.
+	function anyDirty() { return main.dirty || Object.keys( docs ).some( function ( n ) { return docs[ n ].dirty || docs[ n ].gone; } ); }
+	function norm( s ) { return String( s || '' ).replace( /\r\n?/g, '\n' ); }
+	// Page file: compiled by itself, loads on pages or post types; a partial has neither.
+	function isPage( d ) { return !! ( ( d.pages && d.pages.length ) || ( d.types && d.types.length ) ); }
+	function idsOf( pages ) { return pages.map( function ( p ) { return p.id; } ); }
+	// The same wording as the dashboard's file list.
+	function loadsOn( f ) {
+		return ( f.pages || [] ).map( function ( p ) { return p.title || '#' + p.id; } ).concat( ( f.types || [] ).map( function ( t ) { return t + ' (' + __( 'post type', 'tokenforge-crucible' ) + ')'; } ) ).join( ', ' );
+	}
+	function fileUrl( name ) { return '/scss-file' + ( cfg.restUrl.indexOf( '?' ) < 0 ? '?' : '&' ) + 'name=' + encodeURIComponent( name ); }
 	try { var saved = JSON.parse( window.localStorage.getItem( KEY ) || '{}' ); [ 'open', 'min', 'h', 'w', 'side', 'live', 'cheat' ].forEach( function ( k ) { if ( k in saved ) { st[ k ] = saved[ k ]; } } ); } catch ( e ) {}
 	function remember() {
 		try { window.localStorage.setItem( KEY, JSON.stringify( { open: st.open, min: st.min, h: st.h, w: st.w, side: st.side, live: st.live, cheat: st.cheat } ) ); } catch ( e ) {}
@@ -84,6 +112,7 @@
 			'<div class="tf-sdock-resize" title="Drag to resize"></div>' +
 			'<div class="tf-sdock-head">' +
 				'<button type="button" class="tf-sdock-title" data-a="min" title="Minimise / restore">' + ICON.code + '<span>Global SCSS</span></button>' +
+				'<select class="tf-sdock-file" hidden aria-label="' + esc( __( 'SCSS to edit', 'tokenforge-crucible' ) ) + '"></select>' +
 				'<span class="tf-sdock-status" aria-live="polite"></span>' +
 				'<div class="tf-sdock-actions">' +
 					'<button type="button" class="tf-sdock-btn tf-sdock-live" data-a="live" title="Live preview in the canvas while you type">' + ICON.eye + '<span>Live</span></button>' +
@@ -128,24 +157,34 @@
 		var q = root.querySelector( '.tf-sdock-cheat-q' );
 		q.addEventListener( 'input', function () { st.cheatQ = q.value; renderCheat(); } );
 		q.addEventListener( 'keydown', function ( e ) { if ( 'Enter' === e.key ) { e.preventDefault(); var first = root.querySelector( '.tf-sdock-cheat-list li[data-i]' ); if ( first ) { pick( parseInt( first.getAttribute( 'data-i' ), 10 ) ); } } } );
+		var sel = root.querySelector( '.tf-sdock-file' );
+		sel.addEventListener( 'change', function () { pickDoc( sel.value ); } );
 
 		// In the page first: the editor takes a detached textarea for a shadow root and skips the code editor.
-		// shortcut: Bricks keeps the textarea it always had; attach there too once Bricks' own CodeMirror is checked live in the dock.
+		// shortcut: Bricks keeps the textarea it always had; give it Bricks' own CodeMirror once that is checked live in the dock.
 		if ( FLAT ) { p.appendChild( root ); }
-		ed = window.TokenForgeScssEditor.create( root.querySelector( 'textarea' ), {
-			api: api,
-			height: 'fill',
-			codeEditor: cfg.codeEditor || false, // WordPress's code editor outside Bricks (Bricks has its own CodeMirror).
-			textarea: FLAT && ! cfg.codeEditor, // highlighting off (or a builder without it): never a host page's own CodeMirror.
-			data: function () { return { recipes: st.recipes, recipesOn: st.recipesOn, ref: st.ref }; },
-			onChange: changed,
-			onSave: function () { save( false ); }
-		} );
+		main.box = root.querySelector( '.tf-sdock-editor' );
+		makeEditor( main, main.box.querySelector( 'textarea' ), 'Global SCSS' );
+		ed = main.ed;
 		// The code editor wraps lines by its width: tell it when the dock gets wider or narrower (sidebars, canvas moves).
 		if ( FLAT && window.ResizeObserver ) {
 			var rw = 0;
 			new ResizeObserver( function ( es ) { var w = Math.round( es[0].contentRect.width ); if ( w && w !== rw ) { rw = w; ed.refresh(); } } ).observe( root );
 		}
+	}
+
+	function makeEditor( d, ta, label ) {
+		ta.setAttribute( 'aria-label', label );
+		d.ed = window.TokenForgeScssEditor.create( ta, {
+			api: api,
+			height: 'fill',
+			codeEditor: cfg.codeEditor || false, // WordPress's code editor outside Bricks (Bricks has its own CodeMirror).
+			textarea: ! cfg.codeEditor, // highlighting off (or a builder without it): never a host page's own CodeMirror.
+			data: function () { return { recipes: st.recipes, recipesOn: st.recipesOn, ref: st.ref }; },
+			onChange: function ( v ) { changed( v, d ); },
+			onSave: function () { save( false ); }
+		} );
+		if ( d.ed.cm && d.ed.cm.getInputField ) { d.ed.cm.getInputField().setAttribute( 'aria-label', label ); }
 	}
 
 	function mount() {
@@ -237,7 +276,8 @@
 		if ( st.min ) { st.min = false; }
 		remember();
 		layout();
-		if ( ! st.loaded ) { fetchSource( true ).then( function () { if ( st.cheat ) { loadCheat(); } } ); } else if ( ! st.dirty ) { fetchSource( false ); }
+		if ( ! st.loaded ) { fetchSource( true ).then( function () { if ( st.cheat ) { loadCheat(); } } ); } else if ( ! main.dirty ) { fetchSource( false ); }
+		loadFiles();
 		setTimeout( function () { if ( ed ) { ed.focus(); } }, 30 );
 	}
 	function close() {
@@ -248,44 +288,209 @@
 	function toggle() { if ( st.open && ! st.min ) { close(); } else { open(); } }
 
 	// ---- Source ---------------------------------------------------------------
-	function setQuiet( v ) { st.quiet = true; ed.setValue( v ); st.quiet = false; }
+	function setQuiet( d, v ) { d.quiet = true; d.ed.setValue( v ); d.quiet = false; }
 	function fetchSource( force ) {
 		return api( '/scss' ).then( function ( r ) {
-			st.enabled = !! r.enabled; st.sync = ! FLAT && !! r.sync; st.status = r.status || {};
+			st.enabled = !! r.enabled; st.sync = ! FLAT && !! r.sync; main.status = r.status || {};
 			layout();
 			st.ref = r.ref || []; st.recipes = r.recipes || []; st.recipesOn = !! r.recipes_on;
-			if ( force || ! st.dirty ) {
-				st.source = r.source || ''; st.rev = r.rev || ''; st.dirty = false; st.fromBuilder = false; st.elsewhere = null; st.liveErr = null;
-				setQuiet( st.source );
-				ed.setError( st.status.error );
-			} else if ( r.rev !== st.rev ) {
-				st.elsewhere = r;
+			if ( force || ! main.dirty ) {
+				setQuiet( main, r.source || '' );
+				main.saved = main.ed.getValue(); main.rev = r.rev || ''; main.dirty = false; main.fromBuilder = false; main.unsent = false; main.elsewhere = null; main.liveErr = null;
+				showError( main );
+			} else if ( r.rev !== main.rev ) {
+				main.elsewhere = r;
 			}
 			st.loaded = true;
 			renderStatus();
 			renderNotice();
+			renderPicker();
 		} ).catch( function ( e ) { status( 'Could not load Global SCSS (' + e.message + ')', 'err' ); } );
 	}
 	var timer = null;
-	function changed( v ) {
-		if ( st.quiet ) { return; }
-		st.source = v;
-		st.fromBuilder = false;
-		if ( ! st.dirty ) { st.dirty = true; renderStatus(); }
+	function changed( v, d ) {
+		d = d || cur;
+		if ( d.quiet ) { return; }
+		var was = d.dirty;
+		d.fromBuilder = false;
+		if ( d === main ) { main.unsent = true; }
+		mark( d );
+		if ( was !== d.dirty ) { renderStatus(); renderPicker(); }
 		clearTimeout( timer );
 		timer = setTimeout( compile, 450 );
 	}
+	// The unsaved files, for the preview; the server reads the saved ones itself. Nothing is stored.
+	function unsaved() {
+		var out = null;
+		Object.keys( docs ).forEach( function ( n ) {
+			var d = docs[ n ];
+			if ( d.dirty ) { out = out || {}; out[ n ] = { code: d.ed.getValue(), pages: idsOf( d.pages ), types: d.types }; }
+		} );
+		return out;
+	}
+	// The posts the canvas shows, so page files that load on them can be previewed. None when unknown.
+	function pageIds() {
+		var found = [];
+		try {
+			if ( BLOCKS ) {
+				found = [ window.wp.data.select( 'core/editor' ).getCurrentPostId() ];
+			} else if ( BUILDER ) {
+				var doc = canvasDoc(), body = /(?:^|\s)(?:page-id|postid)-(\d+)(?!\S)/;
+				var m = body.exec( doc && doc.body ? doc.body.className : '' ) || /[?&](?:post_id|post|id)=(\d+)/.exec( window.location.search ) || body.exec( document.body.className );
+				found = m ? [ m[1] ] : [];
+			} else {
+				var g = gp(), s = ( g && unref( g.$_state ) ) || {}, b = window.bricksData || {};
+				found = [ s.postId || b.postId, s.editHeaderId || b.editHeaderId, s.editContentId || b.editContentId, s.editFooterId || b.editFooterId ];
+			}
+		} catch ( e ) { return []; }
+		return found.map( Number ).filter( function ( n, i, all ) { return n > 0 && n === Math.floor( n ) && all.indexOf( n ) === i; } );
+	}
+	function previewIds() { return files.some( isPage ) || Object.keys( docs ).some( function ( n ) { return isPage( docs[ n ] ); } ) ? pageIds() : []; }
 	var compileSeq = 0;
-	// fromBuilder: the text came from a builder change, so it is not sent back to the builder.
-	function compile( fromBuilder ) {
-		var seq = ++compileSeq, src = st.source;
-		return api( '/scss-compile', 'POST', { source: src } ).then( function ( r ) {
+	// quiet: nothing is sent to the builder classes (the text came from them, or it was just saved).
+	// The preview is the Global SCSS with every unsaved text; errors are those of the open document.
+	function compile( quiet ) {
+		var seq = ++compileSeq, d = cur, src = main.ed.getValue(), body = { source: src }, drafts = unsaved(), posts = previewIds();
+		if ( drafts ) { body.files = drafts; }
+		if ( d !== main ) { body.file = d.name; }
+		if ( posts.length ) { body.page_ids = posts; }
+		return api( '/scss-compile', 'POST', body ).then( function ( r ) {
 			if ( seq !== compileSeq ) { return; }
-			st.liveErr = r.error || null;
-			ed.setError( st.liveErr );
-			renderStatus();
-			if ( ! r.error && st.live && st.enabled ) { live( r.css || '' ); }
-			if ( ! r.error && true !== fromBuilder ) { livePush( src ); }
+			d.liveErr = r.error || null;
+			if ( d !== main ) { d.loads = !! ( r.page && r.page.loads ); }
+			showError( d );
+			renderStatus( flash );
+			// With an error the last working CSS stays; an error of a page file alone leaves the rest of the preview running.
+			var css = 'string' === typeof r.css && ( ! r.error || d !== main ) ? r.css : null;
+			if ( st.live && st.enabled ) {
+				if ( null !== css ) { live( css ); }
+				if ( r.page ) { livePage( r.page.css ); }
+			}
+			// Only what was typed in the Global SCSS goes to the builder classes: never a file, never a mere switch.
+			if ( null !== css && true !== quiet && main.unsent ) { main.unsent = false; livePush( src ); }
+		} ).catch( function () {} );
+	}
+
+	// ---- SCSS files -------------------------------------------------------------
+	// The picker: the Global SCSS, the partials and the page files, unsaved ones marked.
+	function renderPicker() {
+		var sel = root && root.querySelector( '.tf-sdock-file' );
+		if ( ! sel ) { return; }
+		// A file deleted elsewhere stays while the dock holds its text.
+		var rows = files.filter( function ( f ) { return ! ( docs[ f.name ] && docs[ f.name ].gone ); } )
+			.concat( Object.keys( docs ).filter( function ( n ) { return docs[ n ].gone; } ).map( function ( n ) { return docs[ n ]; } ) );
+		var opt = function ( value, text, d ) {
+			var mark = ! d ? '' : d.gone ? ' (' + __( 'deleted', 'tokenforge-crucible' ) + ')' : d.dirty ? ' (' + __( 'unsaved', 'tokenforge-crucible' ) + ')' : '';
+			return '<option value="' + esc( value ) + '">' + esc( text + mark ) + '</option>';
+		};
+		var group = function ( label, list ) { return list.length ? '<optgroup label="' + esc( label ) + '">' + list.join( '' ) + '</optgroup>' : ''; };
+		var partials = [], pages = [];
+		rows.forEach( function ( f ) {
+			var on = loadsOn( f );
+			( on ? pages : partials ).push( opt( f.name, on ? f.name + ' (' + __( 'Loads on:', 'tokenforge-crucible' ) + ' ' + on + ')' : f.name, docs[ f.name ] ) );
+		} );
+		var hint = __( 'Add, rename or delete files and set Loads on in the dashboard.', 'tokenforge-crucible' );
+		var html = opt( '', __( 'Global SCSS', 'tokenforge-crucible' ), main ) + group( __( 'Partials (@use)', 'tokenforge-crucible' ), partials ) + group( __( 'Page files', 'tokenforge-crucible' ), pages ) + '<option disabled>' + esc( hint ) + '</option>';
+		// Drawn again only when it changed: an open list would close.
+		if ( html !== sel.tfHtml ) { sel.tfHtml = html; sel.innerHTML = html; sel.title = hint; }
+		sel.value = cur.name;
+		// Files only once the Global SCSS is here: the preview is built on it.
+		sel.hidden = ! rows.length || ! st.loaded;
+		root.classList.toggle( 'has-files', ! sel.hidden );
+	}
+	// The open editor changes; every document keeps its own text, cursor and undo.
+	function show( d ) {
+		if ( d !== cur ) {
+			if ( ed.hideHints ) { ed.hideHints(); }
+			cur.box.hidden = true;
+			cur = d;
+			ed = d.ed;
+			d.box.hidden = false;
+			ed.refresh();
+		}
+		renderPicker();
+		showError( d );
+		renderNotice();
+		renderStatus();
+		if ( st.lint ) { lintRun(); }
+		return compile();
+	}
+	function addDoc( f ) {
+		var d = newDoc( f.name ), box = document.createElement( 'div' );
+		box.className = 'tf-sdock-editor';
+		box.innerHTML = '<textarea spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>';
+		root.querySelector( '.tf-sdock-body' ).insertBefore( box, root.querySelector( '.tf-sdock-cheat' ) );
+		d.box = box;
+		/* translators: %s: file name. */
+		makeEditor( d, box.querySelector( 'textarea' ), fill( __( 'SCSS of the file %s', 'tokenforge-crucible' ), f.name ) );
+		setQuiet( d, f.code || '' );
+		d.saved = d.ed.getValue(); d.rev = f.rev || ''; d.pages = f.pages || []; d.types = f.types || [];
+		box.hidden = true; // show() displays it
+		docs[ f.name ] = d;
+		return d;
+	}
+	var opening = 0;
+	function pickDoc( name ) {
+		var seq = ++opening;
+		if ( ! name ) { show( main ); return; }
+		if ( docs[ name ] ) { show( docs[ name ] ); loadFiles(); return; }
+		status( __( 'Loading the file.', 'tokenforge-crucible' ) );
+		api( fileUrl( name ) ).then( function ( r ) {
+			if ( seq !== opening ) { return; }
+			if ( ! r || ! r.ok || ! r.file ) { throw new Error( ( r && r.error ) || 'failed' ); }
+			show( docs[ name ] || addDoc( r.file ) );
+		} ).catch( function ( e ) {
+			if ( seq !== opening ) { return; }
+			renderPicker();
+			/* translators: %s: error message. */
+			status( fill( __( 'Could not open the file (%s).', 'tokenforge-crucible' ), e.message ), 'err' );
+			loadFiles();
+		} );
+	}
+	// The saved version of a file: loaded over the text unless that has edits of its own (or force).
+	function fetchFile( d, force ) {
+		return api( fileUrl( d.name ) ).then( function ( r ) {
+			var f = r && r.ok && r.file;
+			d.gone = ! f;
+			mark( d );
+			if ( ! f ) { return; }
+			var code = norm( f.code );
+			d.pages = f.pages || []; d.types = f.types || [];
+			if ( force || ! d.dirty || d.ed.getValue() === code ) {
+				if ( d.ed.getValue() !== code ) { setQuiet( d, code ); }
+				d.saved = d.ed.getValue(); d.rev = f.rev; d.elsewhere = null; d.liveErr = null;
+				mark( d );
+			} else {
+				d.elsewhere = f;
+			}
+		} ).then( function () {
+			if ( d === cur ) { showError( d ); renderNotice(); renderStatus(); }
+			renderPicker();
+		} ).catch( function () {} );
+	}
+	// Files changed, deleted or renamed elsewhere (the dashboard): the text you have is kept.
+	function reconcile() {
+		var rows = Object.create( null ), changes = false;
+		files.forEach( function ( f ) { rows[ f.name ] = f; } );
+		Object.keys( docs ).forEach( function ( n ) {
+			var d = docs[ n ], f = rows[ n ], was = [ d.gone, d.dirty, !! d.elsewhere ].join();
+			d.gone = ! f;
+			if ( f ) { d.pages = f.pages || []; d.types = f.types || []; }
+			mark( d );
+			if ( f && f.rev === d.rev ) { d.elsewhere = null; } else if ( f && ! d.elsewhere ) { fetchFile( d ); }
+			if ( d === cur && was !== [ d.gone, d.dirty, !! d.elsewhere ].join() ) { changes = true; }
+		} );
+		return changes;
+	}
+	var saves = 0;
+	function loadFiles() {
+		var at = saves;
+		return api( '/scss-files' ).then( function ( r ) {
+			// Asked for before a file save that has finished since: old news.
+			if ( at !== saves || ! r || ! Array.isArray( r.files ) ) { return; }
+			files = r.files;
+			if ( reconcile() ) { showError( cur ); renderNotice(); renderStatus(); }
+			renderPicker();
 		} ).catch( function () {} );
 	}
 
@@ -328,13 +533,14 @@
 		} ).catch( function () { liveBusy = false; } );
 	}
 	// The classes to watch: those with a block, and the one open in the builder.
+	// Builder classes are paired with the Global SCSS only, also while a file is open.
 	function watched( g ) {
-		var names = blockNames( ed ? ed.getValue() : '' ), ac = unref( g.$_activeClass );
+		var names = blockNames( main.ed ? main.ed.getValue() : '' ), ac = unref( g.$_activeClass );
 		if ( ac && 'object' === typeof ac && ac.name && names.indexOf( ac.name ) < 0 ) { names.push( ac.name ); }
 		return names;
 	}
 	function liveWatch() {
-		if ( ! st.sync || ! st.loaded || ! ed || liveBusy || st.saving ) { return; }
+		if ( ! st.sync || ! st.loaded || ! main.ed || liveBusy || st.saving ) { return; }
 		var g = gp(), list = g && builderClassList( g );
 		if ( ! Array.isArray( list ) ) { return; }
 		var changed = [];
@@ -351,22 +557,23 @@
 			delete pend[ n ];
 		} );
 		if ( ! changed.length ) { return; }
-		var src = ed.getValue();
+		var src = main.ed.getValue();
 		liveBusy = true;
 		api( '/scss-live', 'POST', { mode: 'pull', source: src, classes: changed } ).then( function ( r ) {
 			liveBusy = false;
-			if ( r && r.ok && 'string' === typeof r.source && r.source !== ed.getValue() && src === ed.getValue() ) { fromBuilder( r.source ); }
+			if ( r && r.ok && 'string' === typeof r.source && r.source !== main.ed.getValue() && src === main.ed.getValue() ) { fromBuilder( r.source ); }
 		} ).catch( function () { liveBusy = false; } );
 	}
-	// Put SCSS written from a builder change into the editor, where you were.
+	// Put SCSS written from a builder change into the Global SCSS, where you were (never into an open file).
 	function fromBuilder( src ) {
-		var cm = ed.cm, cur = cm ? cm.getCursor() : null, info = cm ? cm.getScrollInfo() : null;
-		setQuiet( src );
-		if ( cm ) { cm.setCursor( cur ); cm.scrollTo( info.left, info.top ); }
-		st.source = src;
-		st.dirty = true;
-		st.fromBuilder = true;
+		var cm = main.ed.cm, at = cm ? cm.getCursor() : null, info = cm ? cm.getScrollInfo() : null;
+		setQuiet( main, src );
+		if ( cm ) { cm.setCursor( at ); cm.scrollTo( info.left, info.top ); }
+		mark( main );
+		main.fromBuilder = true;
+		main.unsent = false; // the builder has it
 		renderStatus();
+		renderPicker();
 		compile( true );
 	}
 
@@ -441,15 +648,41 @@
 	// Block editor, after a save: the canvas shows what was saved (also with Live off), and that is the new saved CSS.
 	function blocksSaved( src ) {
 		if ( ! st.enabled ) { return; }
-		api( '/scss-compile', 'POST', { source: src } ).then( function ( r ) {
+		return api( '/scss-compile', 'POST', { source: src } ).then( function ( r ) {
 			if ( r.error ) { return; }
 			return live( r.css || '' ).then( function ( s ) { if ( s ) { s.__tfSaved = s.textContent; } } );
 		} ).catch( function () {} );
+	}
+	// The page files' CSS, printed after the TokenForge stylesheet. saved: it is what is stored now.
+	function livePage( css, saved ) {
+		var doc = canvasDoc();
+		if ( ! doc ) { return; }
+		var s = doc.getElementById( 'tokenforge-crucible-page-inline-css' ) || doc.getElementById( 'tf-sdock-page' );
+		if ( ! s ) {
+			if ( ! css ) { return; }
+			s = doc.createElement( 'style' );
+			s.id = 'tf-sdock-page';
+			s.__tfSaved = '';
+			var at = doc.getElementById( 'tokenforge-inline-css' ) || doc.getElementById( 'tokenforge-css' );
+			if ( at ) { at.parentNode.insertBefore( s, at.nextSibling ); } else { ( BLOCKS ? doc.body : doc.head || doc.body ).appendChild( s ); }
+		} else if ( null == s.__tfSaved ) { s.__tfSaved = s.textContent; }
+		if ( saved ) { s.__tfSaved = css; }
+		s.textContent = css;
+	}
+	function pageRestore( doc ) {
+		var s = doc.getElementById( 'tokenforge-crucible-page-inline-css' ) || doc.getElementById( 'tf-sdock-page' );
+		if ( s && null != s.__tfSaved ) { s.textContent = s.__tfSaved; }
+	}
+	function pageSaved() {
+		var posts = st.enabled ? previewIds() : [];
+		if ( ! posts.length ) { return; }
+		return api( '/scss-compile', 'POST', { source: '', page_ids: posts } ).then( function ( r ) { if ( r && r.page ) { livePage( r.page.css, true ); } } ).catch( function () {} );
 	}
 	// Put the saved stylesheet back into the canvas.
 	function canvasReload( url, ver ) {
 		var doc = canvasDoc();
 		if ( ! doc ) { return; }
+		if ( ! st.live ) { pageRestore( doc ); }
 		if ( BLOCKS ) {
 			var bs = blocksStyle( doc );
 			if ( bs && null != bs.__tfSaved ) { bs.textContent = bs.__tfSaved; }
@@ -462,11 +695,11 @@
 		var go = function ( u ) {
 			// The canvas has the file with every utility class: stay on it.
 			if ( link && /\/tokenforge-full\.css/.test( link.href ) ) { u = u.replace( /\/tokenforge\.css/, '/tokenforge-full.css' ); }
-			if ( s ) { fetch( u, { credentials: 'same-origin', cache: 'no-store' } ).then( function ( r ) { return r.text(); } ).then( function ( css ) { s.textContent = css; } ).catch( function () {} ); }
+			if ( s ) { return fetch( u, { credentials: 'same-origin', cache: 'no-store' } ).then( function ( r ) { return r.text(); } ).then( function ( css ) { s.textContent = css; } ).catch( function () {} ); }
 			else if ( link ) { link.href = u; }
 		};
-		if ( url ) { go( bust( url, ver ) ); return; }
-		api( '/css-version' ).then( function ( r ) { go( bust( r.url, r.ver ) ); } ).catch( function () {} );
+		if ( url ) { return go( bust( url, ver ) ); }
+		return api( '/css-version' ).then( function ( r ) { return go( bust( r.url, r.ver ) ); } ).catch( function () {} );
 	}
 
 	// ---- Save -----------------------------------------------------------------
@@ -486,25 +719,70 @@
 		list.forEach( function ( c ) { snaps[ c.name ] = JSON.stringify( c.settings || {} ); delete pend[ c.name ]; } );
 		window.TokenForgeCrucibleBuilderClasses( list );
 	}
-	function save( force ) {
+	// create: a file deleted elsewhere is made again.
+	function save( force, create ) {
 		if ( st.saving || ! ed ) { return; }
+		if ( cur !== main ) { saveFile( cur, force, create ); return; }
 		st.saving = true;
 		status( 'Saving…' );
-		var src = ed.getValue();
-		api( '/scss-save', 'POST', { source: src, rev: st.rev, force: !! force } ).then( function ( r ) {
+		var src = main.ed.getValue();
+		api( '/scss-save', 'POST', { source: src, rev: main.rev, force: !! force } ).then( function ( r ) {
 			st.saving = false;
-			if ( r.conflict ) { st.elsewhere = r; renderStatus(); renderNotice(); return; }
+			if ( r.conflict ) { main.elsewhere = r; renderStatus(); renderNotice(); return; }
 			if ( ! r.ok ) { throw new Error( r.error || 'failed' ); }
-			st.rev = r.rev; st.status = r.status || {}; st.dirty = false; st.fromBuilder = false; st.elsewhere = null; st.liveErr = null;
-			if ( 'string' === typeof r.source ) { st.source = r.source; setQuiet( r.source ); }
-			ed.setError( st.status.error );
+			main.rev = r.rev; main.status = r.status || {}; main.fromBuilder = false; main.elsewhere = null; main.liveErr = null;
+			var stored = 'string' === typeof r.source ? norm( r.source ) : src;
+			// Text typed while the save ran is kept (and shows as unsaved).
+			if ( stored !== src && main.ed.getValue() === src ) { setQuiet( main, stored ); }
+			main.saved = stored;
+			mark( main );
+			showError( main );
 			builderClasses( r.synced );
-			if ( BLOCKS ) { blocksSaved( ed.getValue() ); } else { canvasReload( r.css_url, r.css_ver ); }
+			var shown = BLOCKS ? blocksSaved( main.saved ) : canvasReload( r.css_url, r.css_ver );
 			announce( r.css_ver, r.css_url );
 			renderNotice();
 			renderStatus( syncNote( r ) );
 			syncErrors( r );
+			renderPicker();
+			loadFiles();
+			// The reload showed the saved CSS: preview what is still unsaved.
+			if ( st.live && anyDirty() ) { Promise.resolve( shown ).then( function () { return compile( true ); } ).then( function () { syncErrors( r ); } ); }
 		} ).catch( function ( e ) { st.saving = false; status( 'Save failed: ' + e.message, 'err' ); } );
+	}
+	// Saves one file with its own Loads on, read right before: a save never turns a page file into a partial.
+	function saveFile( d, force, create ) {
+		// A file deleted or renamed elsewhere is made again only when you say so (the notice's button).
+		if ( d.gone && ! create ) { renderNotice(); renderStatus(); return; }
+		st.saving = true;
+		status( 'Saving…' );
+		var src = d.ed.getValue();
+		api( fileUrl( d.name ) ).then( function ( now ) {
+			var f = now && now.ok && now.file;
+			if ( ! f && ! create ) { d.gone = true; return null; }
+			if ( f ) { d.gone = false; d.pages = f.pages || []; d.types = f.types || []; }
+			return api( '/scss-file', 'POST', { name: d.name, code: src, rev: d.rev, force: !! force, pages: idsOf( d.pages ), types: d.types } );
+		} ).then( function ( r ) {
+			st.saving = false;
+			if ( null === r ) { mark( d ); renderPicker(); renderNotice(); renderStatus(); return; }
+			if ( r.conflict ) { d.elsewhere = r; renderNotice(); renderStatus(); return; }
+			if ( ! r.ok || ! r.file ) { throw new Error( r.error || 'failed' ); }
+			saves++;
+			d.gone = false; d.elsewhere = null; d.liveErr = null; d.status = {};
+			d.rev = r.rev; d.pages = r.file.pages || []; d.types = r.file.types || []; d.saved = norm( r.file.code );
+			files = r.files || files;
+			mark( d );
+			renderPicker();
+			renderNotice();
+			renderStatus();
+			fileSaved();
+		} ).catch( function ( e ) { st.saving = false; status( 'Save failed: ' + e.message, 'err' ); } );
+	}
+	// A saved file changes the stylesheet (a partial) or the page CSS (a page file): show both, then what is still unsaved.
+	function fileSaved() {
+		api( '/css-version' ).then( function ( v ) {
+			announce( v.ver, v.url );
+			return BLOCKS ? blocksSaved( main.saved ) : canvasReload( v.url, v.ver );
+		} ).catch( function () {} ).then( pageSaved ).then( function () { compile( true ); } );
 	}
 	function syncNote( r ) {
 		var n = r.synced ? r.synced.length : 0;
@@ -522,36 +800,64 @@
 		var el = root && root.querySelector( '.tf-sdock-status' );
 		if ( el ) { el.className = 'tf-sdock-status' + ( kind ? ' is-' + kind : '' ); el.textContent = text; }
 	}
+	// The error shown for a document: of the last compile, or of the saved text.
+	function errorOf( d ) { return d.liveErr || ( ! d.dirty && d.status && d.status.error ) || null; }
+	// The line is highlighted only when the error is in the open document itself.
+	function showError( d ) {
+		var err = errorOf( d );
+		d.ed.setError( err && ( err.file || '' ) === d.name ? err : null );
+	}
+	// "Line 3:5: message"; an error in another file already names that file and line.
+	function errorText( err ) {
+		var msg = 'string' === typeof err ? err : err.message;
+		return ( err.file || '' ) === cur.name && err.line ? 'Line ' + err.line + ( err.column ? ':' + err.column : '' ) + ': ' + msg : msg;
+	}
 	function renderStatus( extra ) {
 		if ( ! root ) { return; }
 		flash = extra || '';
-		var err = st.liveErr || ( ! st.dirty && st.status && st.status.error );
+		var d = cur, err = errorOf( d ), isMain = d === main;
+		// A page file the canvas page does not load is only checked.
+		var away = ! isMain && false === d.loads && isPage( d ) ? ' · ' + __( 'not loaded on this page, only checked', 'tokenforge-crucible' ) : '';
 		if ( ! st.loaded ) { status( 'Loading…' ); return; }
 		if ( ! st.enabled ) { status( 'Global SCSS is switched off (TokenForge, Global SCSS): it is saved but not added to the stylesheet.', 'warn' ); return; }
-		if ( err ) { status( 'Line ' + ( err.line || '?' ) + ( err.column ? ':' + err.column : '' ) + ': ' + err.message + ( st.dirty ? ' (the last working CSS stays)' : '' ), 'err' ); return; }
-		if ( st.dirty ) { status( 'Unsaved' + ( st.fromBuilder ? ' · changed in the builder, Save keeps it (or save the builder)' : '' ) + ( st.live ? ' · live preview' : '' ) + ( st.sync ? ' · the builder shows it live' : '' ), 'dirty' ); return; }
-		status( 'Saved' + ( flash ? ' · ' + flash : '' ) + ( FLAT ? '' : st.sync ? ' · live sync with builder classes' : ' · builder sync off (TokenForge, Global SCSS)' ), 'ok' );
+		if ( d.gone ) { status( __( 'Deleted or renamed somewhere else: your text is kept here.', 'tokenforge-crucible' ), 'warn' ); return; }
+		if ( err ) { status( errorText( err ) + ( d.dirty ? ' (the last working CSS stays)' : '' ), 'err' ); return; }
+		if ( d.dirty ) { status( 'Unsaved' + ( d.fromBuilder ? ' · changed in the builder, Save keeps it (or save the builder)' : '' ) + ( away || ( st.live ? ' · live preview' : '' ) ) + ( st.sync && isMain ? ' · the builder shows it live' : '' ), 'dirty' ); return; }
+		status( 'Saved' + ( flash ? ' · ' + flash : '' ) + away + ( FLAT || ! isMain ? '' : st.sync ? ' · live sync with builder classes' : ' · builder sync off (TokenForge, Global SCSS)' ), 'ok' );
 	}
 	function renderNotice() {
 		if ( ! root ) { return; }
-		var n = root.querySelector( '.tf-sdock-notice' );
-		if ( ! st.elsewhere ) { n.hidden = true; n.innerHTML = ''; return; }
-		n.hidden = false;
-		n.innerHTML = '<span>Global SCSS was changed somewhere else (the dashboard or a builder class sync) while you had unsaved edits.</span>' +
-			'<button type="button" class="tf-sdock-btn" data-a="theirs">Load that version</button>' +
-			'<button type="button" class="tf-sdock-btn" data-a="mine">Overwrite with mine</button>';
+		var n = root.querySelector( '.tf-sdock-notice' ), d = cur, html = '';
+		var btn = function ( a, text ) { return '<button type="button" class="tf-sdock-btn" data-a="' + a + '">' + esc( text ) + '</button>'; };
+		var say = function ( text ) { return '<span>' + esc( text ) + '</span>'; };
+		if ( d.gone ) {
+			/* translators: %s: file name. */
+			html = say( fill( __( 'The file "%s" was deleted or renamed somewhere else. Your text is kept here.', 'tokenforge-crucible' ), d.name ) ) + btn( 'create', __( 'Create it again', 'tokenforge-crucible' ) );
+		} else if ( d.elsewhere ) {
+			/* translators: %s: file name. */
+			var changedFile = __( 'The file "%s" was changed somewhere else while you had unsaved edits.', 'tokenforge-crucible' );
+			html = say( d === main ? __( 'Global SCSS was changed somewhere else (the dashboard or a builder class sync) while you had unsaved edits.', 'tokenforge-crucible' ) : fill( changedFile, d.name ) ) +
+				btn( 'theirs', __( 'Load that version', 'tokenforge-crucible' ) ) + btn( 'mine', __( 'Overwrite with mine', 'tokenforge-crucible' ) );
+		}
+		n.hidden = ! html;
+		n.innerHTML = html;
 	}
 
 	// ---- Token lint drawer (takes the place of the cheatsheet while it is open) --------
+	var lintSeq = 0;
+	// Check and its fixes work on the open document.
 	function lintRun() {
-		var box = root.querySelector( '.tf-sdock-lint' );
+		var box = root.querySelector( '.tf-sdock-lint' ), seq = ++lintSeq;
 		box.textContent = Lint.text.busy;
+		st.source = ed.getValue();
 		api( '/lint', 'POST', { source: st.source } ).then( function ( r ) {
+			if ( seq !== lintSeq ) { return; } // findings of a document no longer open
 			st.lintData = r && r.ok ? r.findings || [] : [];
 			box.innerHTML = r && r.ok ? Lint.html( st.lintData ) : esc( ( r && r.error ) || Lint.text.failed );
-		} ).catch( function () { box.textContent = Lint.text.failed; } );
+		} ).catch( function () { if ( seq === lintSeq ) { box.textContent = Lint.text.failed; } } );
 	}
 	function lintFix( which ) {
+		st.source = ed.getValue();
 		var out = Lint.apply( st.source, 'all' === which ? st.lintData : [ st.lintData[ parseInt( which, 10 ) ] ] );
 		// changed(): unsaved and live preview, as after typing (a plain textarea does not report setValue).
 		if ( out !== st.source ) { ed.setValue( out ); changed( out ); }
@@ -630,7 +936,7 @@
 		if ( FLAT ) {
 			// The first class of the selected block (or element) that has a block here, or its first class.
 			var sel = window.wp && window.wp.data && window.wp.data.select( 'core/block-editor' ), blk = ! BUILDER && sel && sel.getSelectedBlock && sel.getSelectedBlock();
-			var cls = String( ( blk && blk.attributes && blk.attributes.className ) || '' ).split( /\s+/ ).filter( Boolean ), text = ed ? ed.getValue() : '';
+			var cls = String( ( blk && blk.attributes && blk.attributes.className ) || '' ).split( /\s+/ ).filter( Boolean ), text = main.ed ? main.ed.getValue() : '';
 			if ( BUILDER ) { try { cls = [].concat( tb().classes() || [] ).map( String ); } catch ( e ) { cls = []; } }
 			return cls.filter( function ( nm ) { return blockAt( text, nm ) > -1; } )[0] || cls[0] || '';
 		}
@@ -644,7 +950,7 @@
 		var act = unref( g.$_activeElement );
 		var ids = act && act.settings && Array.isArray( act.settings._cssGlobalClasses ) ? act.settings._cssGlobalClasses : [];
 		var names = ids.map( byId ).filter( Boolean );
-		var src = ed ? ed.getValue() : '';
+		var src = main.ed ? main.ed.getValue() : '';
 		return names.find( function ( nm ) { return blockAt( src, nm ) > -1; } ) || names[0] || '';
 	}
 	// Where ".name {" starts (a top-level or nested block), or -1.
@@ -655,6 +961,8 @@
 	}
 	function gotoClass() {
 		if ( ! ed ) { return; }
+		// Class blocks are in the Global SCSS; its compile has its say first, then this answer.
+		if ( cur !== main ) { show( main ).then( gotoClass ); return; }
 		var name = activeClassName();
 		if ( ! name ) { status( BLOCKS ? 'Select a block with a class first.' : 'Select an element with a class (or a class in the selector) first.', 'warn' ); return; }
 		var src = ed.getValue(), at = blockAt( src, name );
@@ -691,7 +999,7 @@
 		else if ( 'save' === a ) { save( false ); }
 		else if ( 'live' === a ) {
 			st.live = ! st.live; remember(); layout(); renderStatus();
-			if ( st.live && st.dirty ) { compile(); } else if ( ! st.live ) { canvasReload(); }
+			if ( st.live && anyDirty() ) { compile(); } else if ( ! st.live ) { canvasReload(); }
 		}
 		else if ( 'cheat' === a ) {
 			st.cheat = ! st.cheat; st.lint = false; st.min = false; remember(); layout();
@@ -701,8 +1009,13 @@
 			st.lint = ! st.lint; st.cheat = false; st.min = false; remember(); layout();
 			if ( st.lint ) { lintRun(); }
 		}
-		else if ( 'theirs' === a ) { fetchSource( true ).then( function () { if ( st.live ) { compile(); } } ); }
+		else if ( 'theirs' === a ) {
+			var of = cur;
+			// The Global SCSS you load goes to the builder classes too.
+			( of === main ? fetchSource( true ) : fetchFile( of, true ) ).then( function () { if ( of === main ) { main.unsent = true; } if ( st.live ) { compile(); } } );
+		}
 		else if ( 'mine' === a ) { save( true ); }
+		else if ( 'create' === a ) { save( false, true ); }
 	}
 
 	// Resize by dragging the top edge (a shield keeps the canvas iframe from swallowing the pointer).
@@ -770,24 +1083,26 @@
 	var channel = null;
 	try { channel = typeof window.BroadcastChannel === 'function' ? new window.BroadcastChannel( 'tokenforge' ) : null; } catch ( e ) {}
 	function elsewhere( d ) {
-		if ( d && 'tokenforge:css' === d.type && 'dock' !== d.from && st.open && st.loaded ) { checkRev(); }
+		if ( d && 'tokenforge:css' === d.type && 'dock' !== d.from && st.open && st.loaded ) { checkRev(); if ( cur === main ) { loadFiles(); } }
 	}
 	if ( channel ) { channel.onmessage = function ( e ) { elsewhere( e.data ); }; }
 	window.addEventListener( 'tokenforge:css', function ( e ) { elsewhere( e.detail ); } );
+	// The Global SCSS and an open file are each checked against their own saved version.
 	function checkRev() {
+		if ( cur !== main ) { loadFiles(); }
 		api( '/scss-rev' ).then( function ( r ) {
-			if ( ! r || ! r.rev || r.rev === st.rev ) { return; }
-			if ( ! st.dirty ) { fetchSource( false ); return; }
+			if ( ! r || ! r.rev || r.rev === main.rev ) { return; }
+			if ( ! main.dirty ) { fetchSource( false ); return; }
 			// Saved elsewhere while you have unsaved text: the builder's save of the same
 			// change (it wrote the same SCSS) is simply taken as saved.
 			api( '/scss' ).then( function ( s ) {
-				if ( s && 'string' === typeof s.source && s.source === ed.getValue() ) {
-					st.rev = s.rev; st.dirty = false; st.fromBuilder = false; st.elsewhere = null; renderStatus(); renderNotice();
-				} else if ( ! st.elsewhere ) { st.elsewhere = r; renderNotice(); }
+				if ( s && 'string' === typeof s.source && norm( s.source ) === main.ed.getValue() ) {
+					main.saved = main.ed.getValue(); main.rev = s.rev; main.dirty = false; main.fromBuilder = false; main.elsewhere = null; renderStatus(); renderNotice(); renderPicker();
+				} else if ( ! main.elsewhere ) { main.elsewhere = r; renderNotice(); }
 			} ).catch( function () {} );
 		} ).catch( function () {} );
 	}
-	window.addEventListener( 'beforeunload', function ( e ) { if ( st.dirty ) { e.preventDefault(); e.returnValue = ''; } } );
+	window.addEventListener( 'beforeunload', function ( e ) { if ( anyDirty() ) { e.preventDefault(); e.returnValue = ''; } } );
 
 	// ---- Start ----------------------------------------------------------------
 	var ticks = 0;
@@ -808,7 +1123,7 @@
 		if ( FLAT ) {
 			// A new canvas (site editor navigation, a builder that loads its canvas again) holds the saved CSS: show the unsaved text there again.
 			var cd = canvasDoc();
-			if ( cd !== lastCanvas ) { lastCanvas = cd; if ( cd && st.dirty && st.live ) { compile(); } }
+			if ( cd !== lastCanvas ) { lastCanvas = cd; if ( cd && st.live && anyDirty() ) { compile(); } }
 		}
 	}, 1000 );
 	var lastCanvas = null;
@@ -818,7 +1133,7 @@
 			if ( ! Array.isArray( rows ) || ! st.loaded || ! st.enabled ) { return rows; }
 			var have = {};
 			rows.forEach( function ( r ) { if ( r ) { have[ r[0] ] = 1; } } );
-			return rows.concat( blockNames( st.source ).filter( function ( n ) { return ! have[ n ]; } ).map( function ( n ) { return [ n, '' ]; } ) );
+			return rows.concat( blockNames( main.ed.getValue() ).filter( function ( n ) { return ! have[ n ]; } ).map( function ( n ) { return [ n, '' ]; } ) );
 		} );
 	}
 	function start() {

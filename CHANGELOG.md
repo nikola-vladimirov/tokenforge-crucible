@@ -2,8 +2,14 @@
 
 All the changes to TokenForge Crucible, newest first.
 
-## Unreleased
+## 0.5.4
 
+- The SCSS panel in the builder and the block editor now opens your SCSS files too: pick a partial or a page file in its header, edit it and save it there. Files are still added, renamed and deleted in the dashboard.
+- The live preview shows partials before you save them, and a page file on the pages it loads on.
+- Bricks 2.5.1: the new inline and block controls for margin, padding and position stay in step with the Global SCSS, both ways. Classes synced before keep their values until you edit them.
+- Fixed: typing your SCSS back to the saved text no longer shows it as unsaved.
+- Fixed: a value set in the builder could be written inside the Custom CSS part of a class and then be lost.
+- Fixed: a value written after a line without a semicolon no longer breaks the SCSS.
 - Tested with WordPress 7.2.
 
 ## 0.5.3

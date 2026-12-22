@@ -418,12 +418,14 @@ add_action( 'add_option_tokenforge_css_meta', 'tokenforge_crucible_page_css_rebu
 /**
  * The CSS of the page files that load on these posts or this post type.
  *
- * @param array  $ids  Post IDs (the page, the templates around it).
- * @param string $type Post type, '' for none.
+ * @param array      $ids    Post IDs (the page, the templates around it).
+ * @param string     $type   Post type, '' for none.
+ * @param array|null $map    Page map to use; null = the saved one. The dock's preview passes its own.
+ * @param array      $drafts Unsaved CSS of page files, by name; used instead of the stored CSS.
  * @return string CSS, '' when nothing loads here or the Global SCSS is switched off.
  */
-function tokenforge_crucible_page_css( $ids, $type ) {
-	$map = tokenforge_crucible_page_map();
+function tokenforge_crucible_page_css( $ids, $type, $map = null, $drafts = array() ) {
+	$map = null === $map ? tokenforge_crucible_page_map() : $map;
 	if ( ! $map ) {
 		return '';
 	}
@@ -443,7 +445,7 @@ function tokenforge_crucible_page_css( $ids, $type ) {
 	$css = '';
 	foreach ( array_unique( array_filter( $names, 'is_string' ) ) as $name ) {
 		if ( '' !== tokenforge_crucible_scss_file_name( $name ) ) {
-			$css .= trim( (string) get_option( tokenforge_crucible_page_css_option( $name ), '' ) ) . "\n";
+			$css .= trim( isset( $drafts[ $name ] ) ? $drafts[ $name ] : (string) get_option( tokenforge_crucible_page_css_option( $name ), '' ) ) . "\n";
 		}
 	}
 	// TokenForge's compile already guards this; a second time here, where it is printed in a style element.
