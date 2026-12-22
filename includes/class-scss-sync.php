@@ -91,6 +91,30 @@ class Scss_Sync {
 		'transition'            => '_cssTransition',
 	);
 
+	/** Logical margin, padding and inset controls (Bricks 2.5.1): CSS property => setting. */
+	const LOGICAL = array(
+		'margin-inline-start'  => '_marginInlineStart',
+		'margin-inline-end'    => '_marginInlineEnd',
+		'margin-block-start'   => '_marginBlockStart',
+		'margin-block-end'     => '_marginBlockEnd',
+		'padding-inline-start' => '_paddingInlineStart',
+		'padding-inline-end'   => '_paddingInlineEnd',
+		'padding-block-start'  => '_paddingBlockStart',
+		'padding-block-end'    => '_paddingBlockEnd',
+		'inset-inline-start'   => '_insetInlineStart',
+		'inset-inline-end'     => '_insetInlineEnd',
+		'inset-block-start'    => '_insetBlockStart',
+		'inset-block-end'      => '_insetBlockEnd',
+	);
+
+	/** The side a logical end is on when read left to right (also how it was read before those controls). */
+	const ENDS = array(
+		'InlineStart' => 'left',
+		'InlineEnd'   => 'right',
+		'BlockStart'  => 'top',
+		'BlockEnd'    => 'bottom',
+	);
+
 	/** Properties whose Bricks field depends on display: [ flex field, grid field ]. */
 	const ALIGN = array(
 		'justify-content' => array( '_justifyContent', '_justifyContentGrid' ),
@@ -235,10 +259,55 @@ class Scss_Sync {
 	private static $busy = false;
 
 	/**
-	 * Constructor: watch Bricks saving its global classes.
+	 * Forced answer of logical_controls(), for tests; null asks the builder's version.
+	 *
+	 * @var bool|null
+	 */
+	private static $logical = null;
+
+	/**
+	 * Read logical declarations as before the logical controls: set while one class
+	 * is handled that still keeps what they gave it then (keeps_physical()).
+	 *
+	 * @var bool
+	 */
+	private static $physical = false;
+
+	/**
+	 * The SCSS as of the last sync, kept when this request stores a new one.
+	 *
+	 * @var string|null
+	 */
+	private static $synced = null;
+
+	/**
+	 * Constructor: watch Bricks saving its global classes, and the SCSS changing.
 	 */
 	public function __construct() {
 		add_action( 'update_option_bricks_global_classes', array( __CLASS__, 'on_classes_saved' ), 20, 2 );
+		add_action( 'update_option_' . tokenforge_crucible_scss_option(), array( __CLASS__, 'remember_synced' ) );
+	}
+
+	/**
+	 * Keep what was synced, to tell which blocks were edited since.
+	 *
+	 * @param mixed $old The SCSS before this change.
+	 * @return void
+	 */
+	public static function remember_synced( $old ) {
+		self::$synced = self::$synced ?? (string) $old;
+	}
+
+	/**
+	 * Does the builder have the logical margin, padding and inset controls?
+	 *
+	 * @return bool
+	 */
+	public static function logical_controls() {
+		if ( null !== self::$logical ) {
+			return self::$logical;
+		}
+		return defined( 'BRICKS_VERSION' ) && version_compare( BRICKS_VERSION, '2.5.1', '>=' );
 	}
 
 	/**
@@ -746,19 +815,105 @@ class Scss_Sync {
 			}
 		}
 		foreach ( $ctx_decls as $ctx => $decls ) {
-			$disp = isset( $display[ $ctx ] ) ? $display[ $ctx ] : ( isset( $display[''] ) ? $display[''] : '' );
-			$grid = false !== strpos( $disp, 'grid' );
+			$disp   = isset( $display[ $ctx ] ) ? $display[ $ctx ] : ( isset( $display[''] ) ? $display[''] : '' );
+			$grid   = false !== strpos( $disp, 'grid' );
+			$mapped = array();
 			foreach ( $decls as $d ) {
 				list( $prop, $value, $imp ) = $d;
-				if ( $imp || 0 === strpos( $prop, '--' ) ) {
-					continue;
+				if ( ! $imp && 0 !== strpos( $prop, '--' ) ) {
+					$mapped[] = self::map_decl( $prop, $value, $grid );
 				}
-				foreach ( self::map_decl( $prop, $value, $grid ) as $k => $v ) {
+			}
+			foreach ( self::source_order( $mapped ) as $list ) {
+				foreach ( $list as $k => $v ) {
 					$units[ $ctx ][ $k ] = $v;
 				}
 			}
 		}
 		return $units;
+	}
+
+	/**
+	 * What a box unit sets (margin, padding or inset; physical or logical).
+	 *
+	 * @param string $k Unit key, "base|sub" or flat "ctx#base|sub".
+	 * @return array|null [ 'box', 'logical', 'sides' => physical sides it can set in any
+	 *                    direction, 'twin' => the other kind's key for the same side ]
+	 */
+	private static function box_side( $k ) {
+		if ( ! preg_match( '/^(.*#)?_(?:(margin|padding)\|(top|right|bottom|left)|(top|right|bottom|left)\||(margin|padding|inset)((Inline|Block)(?:Start|End))\|)$/', (string) $k, $m ) ) {
+			return null;
+		}
+		$m += array_fill( 0, 8, '' );
+		if ( '' !== $m[5] ) {
+			$side = self::ENDS[ $m[6] ];
+			return array(
+				'box'     => $m[5],
+				'logical' => true,
+				'sides'   => 'Inline' === $m[7] ? array( 'left', 'right' ) : array( $side ),
+				'twin'    => $m[1] . ( 'inset' === $m[5] ? "_$side|" : "_{$m[5]}|$side" ),
+			);
+		}
+		$box  = '' !== $m[4] ? 'inset' : $m[2];
+		$side = $m[3] . $m[4];
+		return array(
+			'box'     => $box,
+			'logical' => false,
+			'sides'   => array( $side ),
+			'twin'    => $m[1] . '_' . $box . array_search( $side, self::ENDS, true ) . '|',
+		);
+	}
+
+	/**
+	 * The builder prints a class's logical fields after its physical ones, whatever
+	 * the SCSS order. So a logical value that later physical declarations override
+	 * completely is dropped, and when one is overridden only in part, that box of
+	 * this context is read physically, as before the logical controls.
+	 *
+	 * @param array[] $decls Units of each declaration, in cascade order.
+	 * @return array[]
+	 */
+	private static function source_order( $decls ) {
+		$open = array(); // logical key => its sides that no later physical declaration sets.
+		foreach ( $decls as $list ) {
+			foreach ( array_keys( $list ) as $k ) {
+				$s = self::box_side( $k );
+				if ( ! $s ) {
+					continue;
+				}
+				if ( $s['logical'] ) {
+					$open[ $k ] = $s['sides'];
+					continue;
+				}
+				foreach ( $open as $l => $sides ) {
+					if ( self::box_side( $l )['box'] === $s['box'] ) {
+						$open[ $l ] = array_diff( $sides, $s['sides'] );
+					}
+				}
+			}
+		}
+		$partly = array();
+		foreach ( $open as $l => $sides ) {
+			$s = self::box_side( $l );
+			if ( $sides && count( $sides ) < count( $s['sides'] ) ) {
+				$partly[ $s['box'] ] = true;
+			}
+		}
+		foreach ( $decls as $i => $list ) {
+			$out = array();
+			foreach ( $list as $k => $v ) {
+				$s = self::box_side( $k );
+				if ( ! $s || ! $s['logical'] ) {
+					$out[ $k ] = $v;
+				} elseif ( isset( $partly[ $s['box'] ] ) ) {
+					$out[ $s['twin'] ] = $v;
+				} elseif ( $open[ $k ] ) {
+					$out[ $k ] = $v;
+				}
+			}
+			$decls[ $i ] = $out;
+		}
+		return $decls;
 	}
 
 	/**
@@ -771,6 +926,16 @@ class Scss_Sync {
 	 */
 	public static function map_decl( $prop, $value, $grid ) {
 		$u = array();
+		if ( preg_match( '/^(margin|padding|inset)-(inline|block)(-(start|end))?$/', $prop, $m ) && ! self::$physical && self::logical_controls() ) {
+			// One value of the two-value form sets both ends.
+			$p = isset( $m[4] ) ? array( $value ) : self::split( $value );
+			if ( count( $p ) <= 2 ) {
+				foreach ( isset( $m[4] ) ? array( $m[4] ) : array( 'start', 'end' ) as $i => $edge ) {
+					$u[ self::LOGICAL[ "{$m[1]}-{$m[2]}-$edge" ] . '|' ] = isset( $p[ $i ] ) ? $p[ $i ] : $p[0];
+				}
+			}
+			return $u;
+		}
 		if ( isset( self::SIMPLE[ $prop ] ) ) {
 			$u[ self::SIMPLE[ $prop ] . '|' ] = $value;
 			return $u;
@@ -937,6 +1102,9 @@ class Scss_Sync {
 	 */
 	private static function managed_bases() {
 		$b = array_values( self::SIMPLE );
+		if ( self::logical_controls() ) {
+			$b = array_merge( $b, array_values( self::LOGICAL ) );
+		}
 		foreach ( self::ALIGN as $pair ) {
 			$b = array_merge( $b, array_filter( $pair ) );
 		}
@@ -1043,6 +1211,10 @@ class Scss_Sync {
 			} elseif ( '_background' === $base ) {
 				if ( isset( $val['color'] ) && '' !== self::color_css( $val['color'] ) ) {
 					$units[ $ctx ]['_background|color'] = self::color_css( $val['color'] );
+				}
+			} elseif ( in_array( $base, self::LOGICAL, true ) ) {
+				if ( is_scalar( $val ) && '' !== trim( (string) $val ) ) {
+					$units[ $ctx ][ "$base|" ] = self::num_css( $val ); // the builder adds "px" to a number.
 				}
 			} elseif ( is_scalar( $val ) && '' !== (string) $val ) {
 				$b                      = '_flexDirection' === $base ? '_direction' : ( '_gap' === $base ? '_gridGap' : $base );
@@ -1213,6 +1385,9 @@ class Scss_Sync {
 		if ( '_background' === $base ) {
 			return 'background-color';
 		}
+		if ( preg_match( '/^_(margin|padding|inset)(Inline|Block)(Start|End)$/', $base, $m ) ) {
+			return 'inset' === $m[1] ? 'inset-' . strtolower( $m[2] ) : $m[1];
+		}
 		$own = array(
 			'_boxShadow'  => 'box-shadow',
 			'_cssFilters' => 'filter',
@@ -1244,6 +1419,11 @@ class Scss_Sync {
 			case 'padding':
 			case 'margin':
 				return '/^' . $family . '(-(top|right|bottom|left|block|inline)(-(start|end))?)?$/';
+			case 'inset-inline':
+			case 'inset-block':
+				return '/^' . $family . '(-(start|end))?$/';
+			case 'inset-box':
+				return '/^(inset(-(inline|block)(-(start|end))?)?|top|right|bottom|left)$/';
 			case 'border':
 				return '/^border(-(top|right|bottom|left))?(-(width|style|color))?$/';
 			case 'radius':
@@ -1270,6 +1450,30 @@ class Scss_Sync {
 			return $b[0] . ' ' . $b[1] . ' ' . $b[2];
 		}
 		return implode( ' ', $b );
+	}
+
+	/**
+	 * Both ends of one logical axis: the two-value form when both are set.
+	 *
+	 * @param string $prop A logical axis property ("margin-inline", "inset-block").
+	 * @param string $key  Setting key without the end ("_marginInline").
+	 * @param array  $u    Units of the context.
+	 * @return string[] "prop: value" lines.
+	 */
+	private static function pair_css( $prop, $key, $u ) {
+		$start = isset( $u[ "{$key}Start|" ] ) ? $u[ "{$key}Start|" ] : null;
+		$end   = isset( $u[ "{$key}End|" ] ) ? $u[ "{$key}End|" ] : null;
+		if ( null !== $start && null !== $end && 1 === count( self::split( $start ) ) && 1 === count( self::split( $end ) ) ) {
+			return array( "$prop: " . ( $start === $end ? $start : "$start $end" ) );
+		}
+		$out = array();
+		if ( null !== $start ) {
+			$out[] = "$prop-start: $start";
+		}
+		if ( null !== $end ) {
+			$out[] = "$prop-end: $end";
+		}
+		return $out;
 	}
 
 	/**
@@ -1300,6 +1504,28 @@ class Scss_Sync {
 						}
 					}
 				}
+				// Logical after physical: the builder prints them that way.
+				$out = array_merge( $out, self::pair_css( "$family-inline", "_{$family}Inline", $u ), self::pair_css( "$family-block", "_{$family}Block", $u ) );
+				break;
+			case 'inset-inline':
+			case 'inset-block':
+				$out = self::pair_css( $family, '_inset' . ucfirst( substr( $family, 6 ) ), $u );
+				break;
+			case 'inset-box':
+				$b = array();
+				foreach ( self::SIDES as $s ) {
+					$b[] = $get( "_$s|" );
+				}
+				if ( ! in_array( null, $b, true ) ) {
+					$out[] = 'inset: ' . self::box_css( $b );
+				} else {
+					foreach ( self::SIDES as $i => $s ) {
+						if ( null !== $b[ $i ] ) {
+							$out[] = "$s: {$b[ $i ]}";
+						}
+					}
+				}
+				$out = array_merge( $out, self::pair_css( 'inset-inline', '_insetInline', $u ), self::pair_css( 'inset-block', '_insetBlock', $u ) );
 				break;
 			case 'border':
 				$w = array();
@@ -1721,6 +1947,12 @@ class Scss_Sync {
 			$bp     = $m[1];
 			$pseudo = $m[2];
 		}
+		$own   = array_map( array( __CLASS__, 'family_regex' ), $families ); // "!important" leaves only with its own family.
+		$inset = array( 'top', 'right', 'bottom', 'left', 'inset-inline', 'inset-block' );
+		// Logical inset values must stay after top/right/bottom/left: rewrite all of inset together then.
+		if ( array_intersect( $families, $inset ) && preg_grep( '/^_inset(Inline|Block)/', array_keys( $units ) ) ) {
+			$families = array_merge( array_diff( $families, $inset ), array( 'inset-box' ) );
+		}
 		$lines = array();
 		foreach ( $families as $f ) {
 			$lines = array_merge( $lines, self::family_css( $f, $units ) );
@@ -1750,6 +1982,13 @@ class Scss_Sync {
 		}
 		// Remove the family's declarations in this body.
 		$items  = self::items( $src, $target[0] + 1, $target[1] );
+		$region = self::custom_region(
+			$src,
+			array(
+				'open'  => $target[0],
+				'close' => $target[1],
+			)
+		);
 		$remove = array();
 		$regs   = array_map( array( __CLASS__, 'family_regex' ), $families );
 		$last   = null;
@@ -1760,7 +1999,7 @@ class Scss_Sync {
 			if ( '@' !== $it['text'][0] && preg_match( '/^([a-zA-Z-]+)\s*:/', $it['text'], $pm ) ) {
 				$prop = strtolower( $pm[1] );
 				$hit  = false;
-				foreach ( $regs as $re ) {
+				foreach ( false === stripos( $it['text'], '!important' ) ? $regs : $own as $re ) {
 					if ( preg_match( $re, $prop ) ) {
 						$hit = true;
 						break;
@@ -1797,12 +2036,25 @@ class Scss_Sync {
 			}
 			$at = $prev_end;
 		}
+		// Never write inside the Custom CSS part: it is rewritten from the CSS panel, so the lines would be lost.
+		if ( self::in_region( $at, $region ) ) {
+			$nl = strrpos( substr( $src, 0, $region[0] ), "\n" );
+			$at = false === $nl ? $region[0] : $nl;
+		}
 		$text = '';
 		foreach ( $lines as $l ) {
 			$text .= "\n" . $ind . $l . ';';
 		}
 		if ( ! $last && ! $items && '' !== $text ) {
 			$text .= "\n" . self::indent_at( $src, $target[0] ); // "{}" → one declaration per line, "}" below
+		}
+		// A last statement without ";" gets one, or the new lines would break the SCSS.
+		foreach ( $items as $it ) {
+			if ( '' !== $text && ! empty( $it['open_end'] ) && $at === $it['end'] ) {
+				$raw  = rtrim( substr( $src, $it['start'], $it['end'] - $it['start'] ) );
+				$at   = $it['start'] + strlen( $raw );
+				$text = ( substr( $raw, -strlen( $it['text'] ) ) === $it['text'] ? ';' : "\n;" ) . $text; // past a comment.
+			}
 		}
 		// Apply removals (bottom-up) and the insertion.
 		$edits = array();
@@ -1840,9 +2092,16 @@ class Scss_Sync {
 	 * @return array|null [ open, close ]
 	 */
 	private static function find_child( $src, $target, $level, $piece ) {
+		$region = self::custom_region(
+			$src,
+			array(
+				'open'  => $target[0],
+				'close' => $target[1],
+			)
+		);
 		foreach ( self::items( $src, $target[0] + 1, $target[1] ) as $it ) {
-			if ( 'block' !== $it['type'] ) {
-				continue;
+			if ( 'block' !== $it['type'] || self::in_region( $it['start'], $region ) ) {
+				continue; // a "&:hover" of the Custom CSS part is not the class's own.
 			}
 			if ( 0 === $level ? self::header_is_bp( $it['header'], $piece ) : preg_replace( '/\s+/', '', $it['header'] ) === '&' . $piece ) {
 				return array( $it['open'], $it['close'] );
@@ -1962,6 +2221,17 @@ class Scss_Sync {
 		}
 		$inner = substr( $body, $a + strlen( self::CUSTOM_OPEN ), $b - $a - strlen( self::CUSTOM_OPEN ) );
 		return array( $from + $a, $from + $b + strlen( self::CUSTOM_CLOSE ), $inner );
+	}
+
+	/**
+	 * Is a position inside a Custom CSS region (from custom_region())?
+	 *
+	 * @param int        $i      Position.
+	 * @param array|null $region Region.
+	 * @return bool
+	 */
+	private static function in_region( $i, $region ) {
+		return $region && $i > $region[0] && $i < $region[1];
 	}
 
 	/**
@@ -2183,9 +2453,10 @@ class Scss_Sync {
 	 *
 	 * @param array  $settings Class settings.
 	 * @param string $name     Class name.
+	 * @param array  $under    Flat units below the CSS panel besides the fields (the block's).
 	 * @return array [ 'units' => flat units, 'extras' => builder CSS ('' for none) ]
 	 */
-	public static function builder_view( $settings, $name ) {
+	public static function builder_view( $settings, $name, $under = array() ) {
 		$settings                   = is_array( $settings ) ? $settings : array();
 		$units                      = self::flat( self::settings_to_units( $settings ) );
 		list( $bps, $mobile_first ) = self::breakpoints();
@@ -2230,6 +2501,10 @@ class Scss_Sync {
 						continue; // written by the builder for a grid, not by you.
 					}
 					$mapped = ( $imp || 0 === strpos( $prop, '--' ) ) ? array() : self::map_decl( $prop, $value, $grid );
+					// A physical value over a logical one stays in the panel: the fields cannot hold that order.
+					if ( self::over_logical( $mapped, $uctx, $units, $under ) ) {
+						$mapped = array();
+					}
 					if ( $mapped ) {
 						foreach ( $mapped as $k => $v ) {
 							$units[ $uctx . '#' . $k ] = $v;
@@ -2256,6 +2531,31 @@ class Scss_Sync {
 			'units'  => $units,
 			'extras' => trim( implode( "\n", $extras ) ),
 		);
+	}
+
+	/**
+	 * Is a physical value set over a logical one that is already there?
+	 *
+	 * @param array  $mapped A declaration's units.
+	 * @param string $uctx   Its context.
+	 * @param array  $units  Flat units so far.
+	 * @param array  $under  Flat units the block sets (they win over the panel).
+	 * @return bool
+	 */
+	private static function over_logical( $mapped, $uctx, $units, $under ) {
+		foreach ( array_keys( $mapped ) as $k ) {
+			$p = self::box_side( $k );
+			if ( ! $p || $p['logical'] || isset( $under[ $uctx . '#' . $k ] ) ) {
+				continue;
+			}
+			foreach ( array_keys( $units + $under ) as $fk ) {
+				$l = 0 === strpos( $fk, $uctx . '#' ) ? self::box_side( $fk ) : null;
+				if ( $l && $l['logical'] && $l['box'] === $p['box'] && array_intersect( $l['sides'], $p['sides'] ) ) {
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	/**
@@ -2289,7 +2589,7 @@ class Scss_Sync {
 		if ( '' === trim( $css ) ) {
 			return $src;
 		}
-		$view = self::builder_view( array( '_cssCustom' => $css ), $name );
+		$view = self::builder_view( array( '_cssCustom' => $css ), $name, $scss );
 		if ( ! $view['units'] ) {
 			return $src;
 		}
@@ -2333,7 +2633,7 @@ class Scss_Sync {
 			$changed = true;
 		}
 		$have = self::region_css( $src, $name );
-		$have = '' === $have ? '' : self::builder_view( array( '_cssCustom' => $have ), $name )['extras'];
+		$have = '' === $have ? '' : self::builder_view( array( '_cssCustom' => $have ), $name, $now )['extras'];
 		if ( self::canon_css( $have ) !== self::canon_css( $view['extras'] ) ) {
 			$with = $src;
 			if ( ! isset( self::class_blocks( $with )[ $name ] ) ) {
@@ -2359,6 +2659,7 @@ class Scss_Sync {
 	public static function live_pull( $src, $items ) {
 		$opts   = tokenforge_crucible_sync_settings();
 		$blocks = self::class_blocks( $src );
+		$state  = self::state();
 		foreach ( (array) $items as $c ) {
 			$name = isset( $c['name'] ) ? (string) $c['name'] : '';
 			if ( '' === $name || ! preg_match( '/^-?[_a-zA-Z][\w-]*$/', $name ) ) {
@@ -2370,8 +2671,10 @@ class Scss_Sync {
 					continue 2; // still being typed (the builder itself drops such CSS on save).
 				}
 			}
-			$new = self::builder_view( $settings, $name );
-			$old = self::builder_view( isset( $c['old'] ) && is_array( $c['old'] ) ? $c['old'] : array(), $name );
+			$was            = isset( $c['old'] ) && is_array( $c['old'] ) ? $c['old'] : array();
+			self::$physical = self::keeps_physical( $src, $name, $state['classes'][ $name ] ?? null );
+			$new            = self::builder_view( $settings, $name );
+			$old            = self::builder_view( $was, $name );
 			if ( $new['units'] === $old['units'] && self::canon_css( $new['extras'] ) === self::canon_css( $old['extras'] ) ) {
 				continue; // the builder only rewrote its CSS panel from the fields.
 			}
@@ -2383,11 +2686,90 @@ class Scss_Sync {
 					'units'  => array(),
 					'extras' => '',
 				); // a new block gets the whole class.
+			} elseif ( self::$physical ) {
+				// This change edits the block, so its logical declarations take their own fields.
+				self::$physical = false;
+				$new            = self::builder_view( $settings, $name );
+				$old            = self::builder_view( $was, $name );
+
+				list( $new['units'], $old['units'] ) = self::migrate( self::block_units( $src, $name )['units'], $new['units'], $old['units'] );
 			}
 			list( $src ) = self::builder_into_block( $src, $name, $new, $old['units'] );
 			$blocks      = self::class_blocks( $src );
 		}
+		self::$physical = false;
 		return $src;
+	}
+
+	/**
+	 * Does a class still keep what its logical SCSS gave it before the logical
+	 * controls (physical margin and padding sides, a logical inset in its CSS
+	 * panel)? Only a class synced without them, while its block is unedited since:
+	 * nothing moves by itself.
+	 *
+	 * @param string      $src    SCSS.
+	 * @param string      $name   Class name.
+	 * @param array|null  $entry  Its sync state (null: never synced).
+	 * @param string|null $synced The SCSS of the last sync (null: as stored before this request).
+	 * @return bool
+	 */
+	private static function keeps_physical( $src, $name, $entry, $synced = null ) {
+		if ( null === $entry || ! empty( $entry['logical'] ) || ! self::logical_controls() ) {
+			return false;
+		}
+		$text   = self::block_text( $src, $name );
+		$synced = $synced ?? self::$synced ?? (string) tokenforge_crucible_sync_settings()['source'];
+		return preg_match( '/(margin|padding|inset)-(inline|block)/', $text ) && self::block_text( $synced, $name ) === $text;
+	}
+
+	/**
+	 * A class block with its spacing made even ('' for none).
+	 *
+	 * @param string $src  SCSS.
+	 * @param string $name Class name.
+	 * @return string
+	 */
+	private static function block_text( $src, $name ) {
+		$blocks = self::class_blocks( $src );
+		if ( ! isset( $blocks[ $name ] ) ) {
+			return '';
+		}
+		return (string) preg_replace( '/\s+/', ' ', substr( $src, $blocks[ $name ]['start'], $blocks[ $name ]['end'] - $blocks[ $name ]['start'] ) );
+	}
+
+	/**
+	 * A class that kept physical sides now gets logical fields: in what the builder
+	 * shows and in what was last synced, the sides its logical declarations filled
+	 * become logical, so the old physical value does not stay next to the new one.
+	 * With an empty $last, $moved is the fields that only double a logical value.
+	 *
+	 * @param array $block Flat units the block sets.
+	 * @param array $view  Flat units the builder shows.
+	 * @param array $last  Flat units the block was in step with.
+	 * @return array [ array $view, array $last, array $moved (physical flat units left in the fields) ]
+	 */
+	private static function migrate( $block, $view, $last ) {
+		$moved = array();
+		foreach ( $block as $fk => $v ) {
+			$s = self::box_side( $fk );
+			if ( ! $s || ! $s['logical'] || 'inset' === $s['box'] || isset( $block[ $s['twin'] ] ) ) {
+				continue;
+			}
+			$t     = $s['twin'];
+			$shown = isset( $view[ $t ] ) ? $view[ $t ] : null;
+			if ( ! isset( $last[ $t ] ) && $shown !== $v ) {
+				continue; // this declaration never filled that side.
+			}
+			// Still the value the declaration gave that side? Then it is the logical value now.
+			if ( null !== $shown && ( $shown === $v || $shown === $last[ $t ] ) ) {
+				$moved[ $t ] = $shown;
+				unset( $view[ $t ] );
+				$view += array( $fk => $v );
+			}
+			unset( $last[ $t ] );
+			$last[ $fk ] = $v;
+		}
+		return array( $view, $last, $moved );
 	}
 
 	/**
@@ -2687,8 +3069,11 @@ class Scss_Sync {
 			$i        = $index[ $name ];
 			$settings = isset( $classes[ $i ]['settings'] ) && is_array( $classes[ $i ]['settings'] ) ? $classes[ $i ]['settings'] : array();
 			$prev     = isset( $state['classes'][ $name ]['units'] ) ? $state['classes'][ $name ]['units'] : null;
-			$view     = self::builder_view( $settings, $name );
-			$was      = $src;
+
+			self::$physical = self::keeps_physical( $src, $name, $state['classes'][ $name ] ?? null ); // an unedited block moves nothing.
+
+			$view = self::builder_view( $settings, $name );
+			$was  = $src;
 			// Plain CSS without a field joins the Custom CSS part (the CSS panel).
 			$src = self::adopt_leftovers( $src, $name );
 			// The Custom CSS region goes to its own field, not into the other fields.
@@ -2704,9 +3089,11 @@ class Scss_Sync {
 			if ( $src !== $adopted ) {
 				$scss = self::block_units( $src, $name )['units'];
 			}
+			// Physical fields that only double a logical value of the block: not pulled, and removed.
+			$doubles = self::migrate( $scss, $view['units'], array() )[2];
 			// First sync of this class: what only the builder has comes into the block.
 			if ( null === $prev && ! $dry ) {
-				$pull = array_diff_key( $view['units'], $scss );
+				$pull = array_diff_key( $view['units'], $scss, $doubles );
 				if ( $pull ) {
 					$src   = self::rewrite_block( $src, $name, array_keys( $pull ), self::unflat( $scss + $pull ) );
 					$scss += $pull;
@@ -2719,10 +3106,10 @@ class Scss_Sync {
 				$result['source_changed'] = true;
 			}
 			$prev   = null === $prev ? array() : $prev;
-			$remove = array_keys( array_diff_key( $prev, $scss ) );
+			$remove = array_merge( array_keys( array_diff_key( $prev, $scss ) ), array_keys( $doubles ) );
 			$want   = self::region_css( $src, $name );
 			// Does the builder show what the block says?
-			$differs = self::canon_css( $view['extras'] ) !== self::canon_css( '' === $want ? '' : self::builder_view( array( '_cssCustom' => $want ), $name )['extras'] );
+			$differs = self::canon_css( $view['extras'] ) !== self::canon_css( '' === $want ? '' : self::builder_view( array( '_cssCustom' => $want ), $name, $scss )['extras'] );
 			foreach ( $scss as $fk => $v ) {
 				if ( ! isset( $view['units'][ $fk ] ) || $view['units'][ $fk ] !== $v ) {
 					$differs = true;
@@ -2763,12 +3150,14 @@ class Scss_Sync {
 			if ( ! $dry ) {
 				$keep_before               = isset( $state['classes'][ $name ]['before'] ) ? $state['classes'][ $name ]['before'] : $view['units'];
 				$state['classes'][ $name ] = array(
-					'units'  => $scss,
-					'before' => $differs ? $view['units'] : $keep_before,
+					'units'   => $scss,
+					'before'  => $differs ? $view['units'] : $keep_before,
+					'logical' => self::logical_controls() && ! self::$physical,
 				);
 				$state['custom'][ $name ]  = $want;
 			}
 		}
+		self::$physical = false;
 		if ( $dry ) {
 			return $result;
 		}
@@ -2781,7 +3170,8 @@ class Scss_Sync {
 			update_option( 'bricks_global_classes', array_values( $classes ) );
 		}
 		update_option( self::STATE, $state, false );
-		self::$busy = false;
+		self::$busy   = false;
+		self::$synced = null; // in step with the stored SCSS again.
 		return $result;
 	}
 
@@ -2877,8 +3267,12 @@ class Scss_Sync {
 			if ( '' === $name || ! preg_match( '/^-?[_a-zA-Z][\w-]*$/', $name ) ) {
 				continue; // "w-1/2", "md:flex", "карта": no SCSS block can have that name.
 			}
-			$view  = self::builder_view( isset( $c['settings'] ) ? $c['settings'] : array(), $name );
-			$known = isset( $state['classes'][ $name ] );
+			$settings = isset( $c['settings'] ) ? $c['settings'] : array();
+			$known    = isset( $state['classes'][ $name ] );
+			// A builder save is no SCSS edit: the block counts as the synced one.
+			self::$physical = $known && self::keeps_physical( $src, $name, $state['classes'][ $name ], $src );
+
+			$view = self::builder_view( $settings, $name );
 			if ( ! isset( $blocks[ $name ] ) ) {
 				// Not in SCSS (yet, or its block was removed): add it only when the
 				// builder changed it (if allowed).
@@ -2888,8 +3282,9 @@ class Scss_Sync {
 				}
 				list( $src, $now )         = self::builder_into_block( $src, $name, $view, array() );
 				$state['classes'][ $name ] = array(
-					'units'  => $now,
-					'before' => $now,
+					'units'   => $now,
+					'before'  => $now,
+					'logical' => self::logical_controls(),
 				);
 				$state['custom'][ $name ]  = self::region_css( $src, $name );
 				$blocks                    = self::class_blocks( $src );
@@ -2898,7 +3293,19 @@ class Scss_Sync {
 			}
 			$last   = $known ? $state['classes'][ $name ]['units'] : self::builder_view( isset( $olds[ $name ] ) ? $olds[ $name ] : array(), $name )['units'];
 			$before = $known && isset( $state['classes'][ $name ]['before'] ) ? $state['classes'][ $name ]['before'] : array();
-			$diff   = array();
+			$edited = self::$physical && ( array_diff_assoc( $view['units'], $last ) || array_diff_assoc( $last, $view['units'] ) );
+			$moved  = array(); // physical fields the push below takes out.
+			if ( ! self::logical_controls() ) {
+				// A builder without the logical controls cannot show those values: they were not removed.
+				$view['units'] += array_intersect_key( $last, array_flip( preg_grep( '/_(margin|padding|inset)(Inline|Block)(Start|End)\|$/', array_keys( $last ) ) ) );
+			} elseif ( $edited ) {
+				// This save edits the block, so its logical declarations take their own fields.
+				self::$physical = false;
+				$view           = self::builder_view( $settings, $name );
+
+				list( $view['units'], $last, $moved ) = self::migrate( self::block_units( $src, $name )['units'], $view['units'], $last );
+			}
+			$diff = array();
 			foreach ( array_keys( $view['units'] + $last ) as $fk ) {
 				if ( ( isset( $view['units'][ $fk ] ) ? $view['units'][ $fk ] : null ) !== ( isset( $last[ $fk ] ) ? $last[ $fk ] : null ) ) {
 					$diff[] = $fk;
@@ -2933,27 +3340,36 @@ class Scss_Sync {
 					if ( isset( $last[ $fk ] ) ) {
 						$view['units'][ $fk ] = $last[ $fk ];
 					} else {
+						if ( self::box_side( $fk ) ) {
+							$moved[ $fk ] = $view['units'][ $fk ]; // or it stays next to the value that replaced it.
+						}
 						unset( $view['units'][ $fk ] );
 					}
 				}
 			}
 			list( $src, $now, $changed ) = self::builder_into_block( $src, $name, $view, $last );
-			if ( $changed ) {
+			if ( $moved ) {
+				$restore[ $idx ] = true;
+			}
+			if ( $changed || $edited || $moved ) {
 				$state['classes'][ $name ] = array(
-					'units'  => $now,
-					'before' => $before,
+					'units'   => $now + $moved, // push takes out what the block does not set.
+					'before'  => $before,
+					'logical' => self::logical_controls() && ! self::$physical,
 				);
 				$state['custom'][ $name ]  = self::region_css( $src, $name );
 				$blocks                    = self::class_blocks( $src );
-				$touched                   = true;
+				$touched                   = $touched || $changed;
 			}
 		}
+		self::$physical = false;
 		if ( $touched ) {
 			$opts['source'] = $src;
 			update_option( tokenforge_crucible_scss_option(), $src, false );
+			self::$synced = null; // this write is the sync itself, not an edit.
 		}
 		if ( $restore ) {
-			// Put the SCSS values back over the stale copy (fields and CSS panel).
+			// Put the SCSS values back over a stale copy (fields and CSS panel), or move classes to their logical fields.
 			update_option( self::STATE, $state, false );
 			self::$busy = false;
 			self::push();
