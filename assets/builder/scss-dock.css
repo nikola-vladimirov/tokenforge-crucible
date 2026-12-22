@@ -54,6 +54,16 @@
 #tf-sdock.is-min .tf-sdock-live, #tf-sdock.is-min .tf-sdock-cheatbtn, #tf-sdock.is-min .tf-sdock-lintbtn { display: none; }
 #tf-sdock .tf-sdock-icon.is-on { background: var(--sd-accent); color: var(--sd-accent-ink); }
 
+/* File picker (Global SCSS and the SCSS files): it names the open document, so the title keeps only its icon.
+   The rules outweigh wp-admin's own select styles. */
+#tf-sdock .tf-sdock-file { flex: 0 1 auto; min-width: 0; max-width: 280px; height: 24px; min-height: 0; margin: 0; padding: 0 4px; border: 1px solid var(--sd-line); border-radius: var(--sd-radius); background: var(--sd-bg); color: var(--sd-text); box-shadow: none; -webkit-appearance: menulist; appearance: auto; font: 600 12px/1.4 var(--sd-mono); cursor: pointer; }
+#tf-sdock .tf-sdock-file:focus-visible { outline: 2px solid var(--sd-accent); outline-offset: 1px; }
+#tf-sdock .tf-sdock-file option, #tf-sdock .tf-sdock-file optgroup { background: var(--sd-bg); color: var(--sd-text); }
+#tf-sdock.has-files .tf-sdock-title span { display: none; }
+#tf-sdock.has-files:not(.is-left):not(.is-right):not(.is-min) .tf-sdock-title { margin-right: 0; }
+#tf-sdock.has-files:not(.is-left):not(.is-right):not(.is-min) .tf-sdock-file { margin-right: auto; }
+#tf-sdock.is-left .tf-sdock-file, #tf-sdock.is-right .tf-sdock-file { flex: 1 1 140px; max-width: none; }
+
 /* Notice (changed elsewhere) */
 .tf-sdock-notice { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 10px; background: var(--builder-bg-warning, rgba(255,149,0,.1)); border-bottom: 1px solid var(--sd-line); color: var(--sd-text); font-size: 12px; }
 .tf-sdock-notice[hidden] { display: none; }
@@ -63,6 +73,7 @@
 .tf-sdock-body { display: flex; flex: 1 1 auto; min-height: 0; }
 #tf-sdock.is-min .tf-sdock-body, #tf-sdock.is-min .tf-sdock-notice { display: none; }
 .tf-sdock-editor { position: relative; flex: 1 1 auto; min-width: 0; min-height: 0; display: flex; }
+#tf-sdock .tf-sdock-editor[hidden] { display: none; }
 #tf-sdock .tf-sdock-editor textarea { all: unset; box-sizing: border-box; display: block; width: 100%; height: 100%; padding: 10px 14px; margin: 0; border: 0; resize: none; overflow: auto; white-space: pre; background: var(--sd-bg); color: var(--sd-text); caret-color: var(--sd-accent); font-family: var(--sd-mono); font-size: 13px; line-height: 1.6; tab-size: 4; -moz-tab-size: 4; }
 #tf-sdock .tf-sdock-editor textarea::selection { background: rgba(255, 213, 77, .28); }
 /* Outline bar (Jump to, Add section) as a slim row on top of the editor, in every dock position; narrow docks keep only the # and ## marks on the add buttons */

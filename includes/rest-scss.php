@@ -25,6 +25,163 @@ function tokenforge_crucible_scss_status( $source ) {
 }
 
 /**
+ * An error of a compile, as seen from the document open in the dock: the message names the file
+ * the error is in only when that is not the open one.
+ *
+ * @param mixed  $error Error of tokenforge_crucible_compile(), or null.
+ * @param string $from  The text that was compiled ('' = the Global SCSS).
+ * @param string $view  The document open in the dock ('' = the Global SCSS).
+ * @return mixed
+ */
+function tokenforge_crucible_scss_error_for( $error, $from, $view ) {
+	if ( null === $error ) {
+		return null;
+	}
+	$error         = is_array( $error ) ? $error : array(
+		'message' => (string) $error,
+		'line'    => 0,
+		'column'  => 0,
+	);
+	$file          = isset( $error['file'] ) ? (string) $error['file'] : $from;
+	$error['file'] = $file;
+	// tokenforge_crucible_compile() has named the file when it is not the one it compiled;
+	// the message should name it when it is not the open one.
+	$named = $file !== $from;
+	$other = $file !== $view;
+	if ( ( $named && $other ) || ( ! $named && ! $other ) ) {
+		return $error;
+	}
+	$line = isset( $error['line'] ) ? (int) $error['line'] : 0;
+	$name = '' === $file ? __( 'Global SCSS', 'tokenforge-crucible' ) : $file;
+	/* translators: 1: error message, 2: file name, 3: line number. */
+	$wrap                   = sprintf( __( '%1$s (in the file "%2$s", line %3$d)', 'tokenforge-crucible' ), "\0", $name, $line );
+	list( $before, $after ) = array_pad( explode( "\0", $wrap, 2 ), 2, '' );
+	$message                = isset( $error['message'] ) ? (string) $error['message'] : '';
+	if ( ! $named ) {
+		// Without a line (a text that is too large) only the file is named.
+		/* translators: 1: error message, 2: file name. */
+		$error['message'] = $line ? $before . $message . $after : sprintf( __( '%1$s (in the file "%2$s")', 'tokenforge-crucible' ), $message, $name );
+		return $error;
+	}
+	// Take the name off again. Built back and compared, as either end can be empty.
+	$inner = (string) substr( $message, strlen( $before ), strlen( $message ) - strlen( $before ) - strlen( $after ) );
+	if ( $before . $inner . $after === $message ) {
+		$error['message'] = $inner;
+	}
+	return $error;
+}
+
+/**
+ * Compiles the Global SCSS with the dock's unsaved files, for its live preview. Stores nothing.
+ *
+ * The CSS is the Global SCSS with those files. A page file that is open is compiled by itself,
+ * and a partial that is open is also checked in the page files that load it. With page_ids, the
+ * answer has the page files' CSS for those posts, with the unsaved text.
+ *
+ * @param string $source The Global SCSS, as in the dock.
+ * @param array  $body   Request: files (name => { code, pages, types }), file (the open one), page_ids.
+ * @return array { ok, css (null when the Global SCSS does not compile), error, page: { css, loads } }
+ */
+function tokenforge_crucible_scss_preview( $source, $body ) {
+	$fail   = static function ( $message ) {
+		return array(
+			'ok'    => false,
+			'css'   => null,
+			'error' => array(
+				'message' => $message,
+				'line'    => 0,
+				'column'  => 0,
+				'file'    => '',
+			),
+		);
+	};
+	$open   = isset( $body['file'] ) ? $body['file'] : '';
+	$drafts = isset( $body['files'] ) ? $body['files'] : array();
+	if ( '' !== $open && '' === tokenforge_crucible_scss_file_name( $open ) ) {
+		return $fail( __( 'Not a file name. Use lower case letters, digits, "-" and "_", with "/" for folders (up to four parts).', 'tokenforge-crucible' ) );
+	}
+	if ( ! is_array( $drafts ) || count( $drafts ) > TOKENFORGE_CRUCIBLE_SCSS_FILES_MAX ) {
+		return $fail( __( 'No SCSS was sent.', 'tokenforge-crucible' ) );
+	}
+	foreach ( $drafts as $name => $draft ) {
+		if ( '' === tokenforge_crucible_scss_file_name( (string) $name ) ) {
+			return $fail( __( 'Not a file name. Use lower case letters, digits, "-" and "_", with "/" for folders (up to four parts).', 'tokenforge-crucible' ) );
+		}
+		if ( ! is_array( $draft ) || ! isset( $draft['code'] ) || ! is_string( $draft['code'] ) ) {
+			return $fail( __( 'No SCSS was sent.', 'tokenforge-crucible' ) );
+		}
+		if ( strlen( str_replace( "\r\n", "\n", $draft['code'] ) ) > TOKENFORGE_CRUCIBLE_SCSS_MAX_BYTES ) {
+			/* translators: %s: file name. */
+			return $fail( sprintf( __( 'The file "%s" is larger than 100 KB.', 'tokenforge-crucible' ), $name ) );
+		}
+	}
+
+	// The unsaved files over the saved ones (replaced, not merged: a file name can be a number).
+	$files = array_replace( tokenforge_crucible_scss_files(), tokenforge_crucible_scss_files_clean( $drafts ) );
+	$main  = tokenforge_crucible_compile( $source, '', $files );
+	$error = tokenforge_crucible_scss_error_for( $main['error'], '', $open );
+
+	if ( isset( $files[ $open ] ) && ( $files[ $open ]['pages'] || $files[ $open ]['types'] ) ) {
+		// A page file compiles by itself: its own error comes first.
+		$r     = tokenforge_crucible_compile( $files[ $open ]['code'], $open, $files );
+		$error = null === $r['error'] ? $error : tokenforge_crucible_scss_error_for( $r['error'], $open, $open );
+	} elseif ( isset( $files[ $open ] ) && null === $error ) {
+		// A partial may be loaded only by page files (a save checks those too).
+		// shortcut: the first 10 page files that load it, so typing stays quick; a save checks them all.
+		$checked = 0;
+		foreach ( $files as $name => $file ) {
+			if ( ! $file['pages'] && ! $file['types'] ) {
+				continue;
+			}
+			$bundle = tokenforge_crucible_bundle( $file['code'], (string) $name, $files );
+			if ( null === $bundle['error'] && ! in_array( $open, array_column( (array) $bundle['map'], 0 ), true ) ) {
+				continue;
+			}
+			$r = tokenforge_crucible_compile( $file['code'], (string) $name, $files );
+			if ( null !== $r['error'] ) {
+				$error = tokenforge_crucible_scss_error_for( $r['error'], (string) $name, $open );
+				break;
+			}
+			if ( ++$checked >= 10 ) {
+				break;
+			}
+		}
+	}
+
+	$out = array(
+		'ok'    => null === $error,
+		'css'   => null === $main['error'] ? $main['css'] : null,
+		'error' => $error,
+	);
+
+	$ids = isset( $body['page_ids'] ) && is_array( $body['page_ids'] ) ? $body['page_ids'] : array();
+	$ids = array_slice( array_values( array_filter( array_map( 'absint', array_filter( $ids, 'is_scalar' ) ) ) ), 0, 10 );
+	if ( $ids ) {
+		// The first ID is the page shown (the others: the templates around it).
+		$type  = (string) get_post_type( $ids[0] );
+		$loads = static function ( $file ) use ( $ids, $type ) {
+			return array_intersect( $file['pages'], $ids ) || ( '' !== $type && in_array( $type, $file['types'], true ) );
+		};
+		$new   = array();
+		foreach ( $drafts ? $files : array() as $name => $file ) {
+			if ( $loads( $file ) ) {
+				$r = tokenforge_crucible_compile( $file['code'], (string) $name, $files );
+				// With an error the saved CSS of that file stays.
+				if ( null === $r['error'] ) {
+					$new[ $name ] = (string) $r['css'];
+				}
+			}
+		}
+		$out['page'] = array(
+			'css'   => tokenforge_crucible_page_css( $ids, $type, tokenforge_crucible_page_map_of( $files ), $new ),
+			'loads' => isset( $files[ $open ] ) && $loads( $files[ $open ] ),
+		);
+	}
+
+	return $out;
+}
+
+/**
  * Reference data for the dock (empty for now).
  *
  * @return array
@@ -132,6 +289,10 @@ function tokenforge_crucible_register_dock_routes() {
 			'callback'            => static function ( $request ) {
 				$body   = (array) $request->get_json_params();
 				$source = isset( $body['source'] ) ? (string) $body['source'] : '';
+				// The dock with SCSS files open or unsaved, or page files to show.
+				if ( isset( $body['file'] ) || isset( $body['files'] ) || isset( $body['page_ids'] ) ) {
+					return rest_ensure_response( tokenforge_crucible_scss_preview( $source, $body ) );
+				}
 				$result = tokenforge_crucible_compile( $source );
 
 				return rest_ensure_response(
