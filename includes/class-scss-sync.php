@@ -2461,6 +2461,7 @@ class Scss_Sync {
 		$units                      = self::flat( self::settings_to_units( $settings ) );
 		list( $bps, $mobile_first ) = self::breakpoints();
 		$extras                     = array();
+		$stay                       = array(); // "ctx#box" whose values stay in the panel from here on.
 		ksort( $settings ); // "_cssCustom" before its breakpoint versions
 		foreach ( $settings as $key => $css ) {
 			if ( ! is_string( $css ) || '' === trim( $css ) || ! preg_match( '/^_cssCustom(:.*)?$/', (string) $key, $km ) ) {
@@ -2502,7 +2503,16 @@ class Scss_Sync {
 					}
 					$mapped = ( $imp || 0 === strpos( $prop, '--' ) ) ? array() : self::map_decl( $prop, $value, $grid );
 					// A physical value over a logical one stays in the panel: the fields cannot hold that order.
-					if ( self::over_logical( $mapped, $uctx, $units, $under ) ) {
+					// What follows it for the same box stays too, or the value in the panel would beat it.
+					$boxes = array();
+					foreach ( array_keys( array_diff_key( self::flat( array( $uctx => $mapped ) ), $under ) ) as $fk ) {
+						$side = self::box_side( $fk );
+						if ( $side ) {
+							$boxes[ $uctx . '#' . $side['box'] ] = true;
+						}
+					}
+					if ( array_intersect_key( $boxes, $stay ) || self::over_logical( $mapped, $uctx, $units, $under ) ) {
+						$stay  += $boxes;
 						$mapped = array();
 					}
 					if ( $mapped ) {
