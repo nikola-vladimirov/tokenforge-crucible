@@ -98,7 +98,7 @@ add_action( 'admin_notices', 'tokenforge_crucible_builder_hook_notice' );
 function tokenforge_crucible_dock_assets( $platform = '', $builder = '' ) {
 	$base = plugin_dir_url( TOKENFORGE_CRUCIBLE_FILE );
 	$ver  = TOKENFORGE_CRUCIBLE_VERSION;
-	$deps = array( 'tokenforge-crucible-scss-editor', 'tokenforge-crucible-builder-classes', 'tokenforge-crucible-scss-lint' );
+	$deps = array( 'wp-i18n', 'tokenforge-crucible-scss-editor', 'tokenforge-crucible-builder-classes', 'tokenforge-crucible-scss-lint' );
 	$cfg  = array(
 		'restUrl'  => esc_url_raw( rest_url( 'tokenforge-crucible/v1' ) ),
 		'tfRest'   => esc_url_raw( rest_url( 'tokenforge/v1' ) ),
@@ -140,6 +140,7 @@ function tokenforge_crucible_dock_assets( $platform = '', $builder = '' ) {
 	wp_enqueue_style( 'tokenforge-crucible-scss-dock', $base . 'assets/builder/scss-dock.css', array(), $ver );
 	wp_enqueue_script( 'tokenforge-crucible-builder-classes', plugin_dir_url( TOKENFORGE_CRUCIBLE_FILE ) . 'assets/builder/builder-classes.js', array(), TOKENFORGE_CRUCIBLE_VERSION, true );
 	wp_enqueue_script( 'tokenforge-crucible-scss-dock', $base . 'assets/builder/scss-dock.js', $deps, $ver, true );
+	wp_set_script_translations( 'tokenforge-crucible-scss-dock', 'tokenforge-crucible', plugin_dir_path( TOKENFORGE_CRUCIBLE_FILE ) . 'languages' );
 
 	wp_localize_script( 'tokenforge-crucible-scss-dock', 'TokenForgeDockCfg', $cfg );
 }
