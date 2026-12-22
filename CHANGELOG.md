@@ -2,7 +2,7 @@
 
 All the changes to TokenForge Crucible, newest first.
 
-## Unreleased
+## 0.5.4
 
 - The SCSS panel in the builder and the block editor now opens your SCSS files too: pick a partial or a page file in its header, edit it and save it there. Files are still added, renamed and deleted in the dashboard.
 - The live preview shows partials before you save them, and a page file on the pages it loads on.

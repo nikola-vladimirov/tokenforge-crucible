@@ -2,7 +2,7 @@
 Requires at least: 6.0
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 0.5.3
+Stable tag: 0.5.4
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -31,6 +31,12 @@ Developed by Prista Digital, https://pristadigital.com
 == Changelog ==
 
 The full history is in CHANGELOG.md.
+
+= 0.5.4 =
+* The SCSS dock also opens your SCSS files: pick a partial or a page file in its header, edit it and save it there. The live preview shows it before you save.
+* Bricks 2.5.1: the inline and block controls for margin, padding and position stay in step with the Global SCSS, both ways.
+* Fixes: "Unsaved" goes away when you type back to the saved text, and values set in the builder are no longer written inside the Custom CSS part of a class or after a line without a semicolon.
+* Tested with WordPress 7.2.
 
 = 0.5.3 =
 * The readme names TokenForge 0.58.2: from that version, the dock's live preview in the canvas replaces your saved SCSS instead of sitting on top of it.
